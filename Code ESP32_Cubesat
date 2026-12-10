@@ -1,0 +1,611 @@
+#include <WiFi.h>
+#include <esp_now.h>
+#include <esp_wifi.h>
+#include <esp_arduino_version.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/queue.h>
+
+// ========== CONFIGURACION ==========
+
+uint8_t MAC_TIERRA[6] = {
+  0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF
+};
+
+#define CANAL_WIFI 1
+#define PERIODO_MS 250
+
+// LED deshabilitados porque los controla el PIC
+
+#define PIN_LED_M1 -1
+#define PIN_LED_M2 -1
+#define PIN_LED_M3 -1
+
+// ========== PROTOCOLO ==========
+
+#define CLAVE_CMD 0xA5
+#define CLAVE_ACK 0x5A
+
+#define VAL_BMP280  (1 << 0)
+#define VAL_MPU6050 (1 << 1)
+#define VAL_INA219  (1 << 2)
+#define VAL_HW495   (1 << 3)
+
+#define EST_MEC1     (1 << 0)
+#define EST_MEC2     (1 << 1)
+#define EST_MEC3     (1 << 2)
+#define EST_BAT_BAJA (1 << 3)
+
+#define RES_EJECUTADO 0
+#define RES_CRC 1
+#define RES_DESCONOC 2
+#define RES_DUPLICADO 3
+
+struct __attribute__((packed)) Telemetria {
+
+  uint32_t contador;
+  uint32_t tiempo_ms;
+
+  float presion_Pa;
+  float altitud_m;
+  float temperatura_C;
+  float vbat_V;
+
+  float gyro[3];
+  float acel[3];
+
+  uint16_t hall_raw;
+  float hall_mV;
+
+  uint16_t validez;
+  uint8_t estado;
+  uint8_t crc;
+};
+
+struct __attribute__((packed)) Comando {
+
+  uint8_t clave;
+  uint8_t codigo;
+  uint16_t seq;
+  uint8_t crc;
+};
+
+struct __attribute__((packed)) Confirmacion {
+
+  uint8_t clave;
+  uint8_t codigo;
+  uint16_t seq;
+  uint8_t resultado;
+  uint8_t crc;
+};
+
+struct Rx {
+
+  uint8_t mac[6];
+  uint8_t len;
+  uint8_t datos[250];
+};
+
+static_assert(sizeof(Telemetria) == 58, "Error telemetria");
+static_assert(sizeof(Comando) == 5, "Error comando");
+static_assert(sizeof(Confirmacion) == 6, "Error ACK");
+
+// ========== CRC8 ==========
+
+uint8_t crc8(const uint8_t *d, size_t n) {
+
+  uint8_t c = 0;
+
+  while (n--) {
+
+    c ^= *d++;
+
+    for (uint8_t i = 0; i < 8; i++) {
+
+      c = (c & 0x80)
+          ? (uint8_t)((c << 1) ^ 0x07)
+          : (uint8_t)(c << 1);
+    }
+  }
+
+  return c;
+}
+
+// ========== COLA DE RECEPCION ==========
+
+#define N_RX 8
+
+QueueHandle_t colaRx = nullptr;
+
+void encolar(const uint8_t *mac,
+             const uint8_t *datos, int len) {
+
+  if (!colaRx || len <= 0 || len > 250) return;
+
+  Rx r = {};
+
+  memcpy(r.mac, mac, 6);
+
+  r.len = len;
+
+  memcpy(r.datos, datos, len);
+
+  xQueueSend(colaRx, &r, 0);
+}
+
+bool desencolar(Rx &r) {
+
+  return colaRx &&
+         xQueueReceive(colaRx, &r, 0) == pdTRUE;
+}
+
+#if ESP_ARDUINO_VERSION >= ESP_ARDUINO_VERSION_VAL(3, 0, 0)
+
+void alRecibir(const esp_now_recv_info_t *info,
+               const uint8_t *datos, int len) {
+
+  encolar(info->src_addr, datos, len);
+}
+
+#else
+
+void alRecibir(const uint8_t *mac,
+               const uint8_t *datos, int len) {
+
+  encolar(mac, datos, len);
+}
+
+#endif
+
+// ========== VARIABLES ==========
+
+uint8_t estadoMec = 0;
+
+uint32_t contador = 0;
+uint32_t tUltimo = 0;
+
+float P0 = 0;
+
+bool tieneP0 = false;
+
+uint16_t ultimaSeq = 0;
+
+bool hayUltimaSeq = false;
+
+uint32_t falloEnvio = 0;
+
+// ========== REGISTRAR ESP32 ==========
+
+void asegurarPeer(const uint8_t *mac) {
+
+  if (esp_now_is_peer_exist(mac)) return;
+
+  esp_now_peer_info_t p = {};
+
+  memcpy(p.peer_addr, mac, 6);
+
+  p.channel = 0;
+  p.ifidx = WIFI_IF_STA;
+  p.encrypt = false;
+
+  esp_now_add_peer(&p);
+}
+
+// ========== LED OPCIONALES ==========
+
+void actualizarLeds() {
+
+  if (PIN_LED_M1 >= 0) {
+
+    digitalWrite(
+      PIN_LED_M1,
+      (estadoMec & EST_MEC1) ? HIGH : LOW
+    );
+  }
+
+  if (PIN_LED_M2 >= 0) {
+
+    digitalWrite(
+      PIN_LED_M2,
+      (estadoMec & EST_MEC2) ? HIGH : LOW
+    );
+  }
+
+  if (PIN_LED_M3 >= 0) {
+
+    digitalWrite(
+      PIN_LED_M3,
+      (estadoMec & EST_MEC3) ? HIGH : LOW
+    );
+  }
+}
+
+// ========== DATOS SIMULADOS ==========
+
+float ruido(float amp) {
+
+  return ((float)random(-1000, 1001)
+          / 1000.0f) * amp;
+}
+
+float redondear(float x, float paso) {
+
+  return roundf(x / paso) * paso;
+}
+
+void generarDatosSimulados(Telemetria &t) {
+
+  float s = millis() / 1000.0f;
+
+  // BMP280: presion
+
+  float P = redondear(
+    82000.0f +
+    40.0f * sinf(2 * PI * s / 20.0f) +
+    ruido(2.0f),
+    1.0f
+  );
+
+  if (!tieneP0) {
+
+    P0 = P;
+    tieneP0 = true;
+  }
+
+  // Altitud relativa
+
+  float h = 44330.0f *
+            (1.0f - powf(P / P0, 0.1903f));
+
+  t.contador = contador;
+  t.tiempo_ms = millis();
+
+  t.presion_Pa = P;
+
+  t.altitud_m = redondear(h, 0.1f);
+
+  // Temperatura
+
+  t.temperatura_C = redondear(
+    24.0f +
+    1.5f * sinf(2 * PI * s / 60.0f) +
+    ruido(0.05f),
+    0.1f
+  );
+
+  // Voltaje de bateria
+
+  t.vbat_V = redondear(
+    4.15f - 0.0002f * s + ruido(0.004f),
+    0.01f
+  );
+
+  // MPU6050: giroscopio
+
+  for (int i = 0; i < 3; i++) {
+
+    t.gyro[i] = redondear(
+      5.0f * sinf(
+        2 * PI * s / (8.0f + 3 * i)
+      ) + ruido(0.3f),
+      0.1f
+    );
+  }
+
+  // MPU6050: acelerometro
+
+  t.acel[0] = redondear(
+    0.2f * sinf(2 * PI * s / 5.0f) +
+    ruido(0.02f),
+    0.001f
+  );
+
+  t.acel[1] = redondear(
+    0.2f * cosf(2 * PI * s / 7.0f) +
+    ruido(0.02f),
+    0.001f
+  );
+
+  t.acel[2] = redondear(
+    9.81f + ruido(0.03f),
+    0.001f
+  );
+
+  // HW495: sensor Hall
+
+  int raw = 512 +
+            (int)(60.0f *
+            sinf(2 * PI * s / 12.0f)) +
+            random(-3, 4);
+
+  t.hall_raw = constrain(raw, 0, 1023);
+
+  t.hall_mV =
+    t.hall_raw * 3300.0f / 1023.0f;
+
+  // Sensores validos
+
+  t.validez =
+    VAL_BMP280 |
+    VAL_MPU6050 |
+    VAL_INA219 |
+    VAL_HW495;
+
+  // Estado de mecanismos
+
+  t.estado = estadoMec & 0x07;
+
+  if (t.vbat_V < 3.40f) {
+
+    t.estado |= EST_BAT_BAJA;
+  }
+
+  // CRC del paquete
+
+  t.crc = crc8(
+    (const uint8_t *)&t,
+    sizeof(Telemetria) - 1
+  );
+}
+
+// ========== ENVIAR CONFIRMACION ==========
+
+void enviarConfirmacion(
+  const uint8_t *destino,
+  uint8_t codigo,
+  uint16_t seq,
+  uint8_t resultado
+) {
+
+  Confirmacion a;
+
+  a.clave = CLAVE_ACK;
+  a.codigo = codigo;
+  a.seq = seq;
+  a.resultado = resultado;
+
+  a.crc = crc8(
+    (const uint8_t *)&a,
+    sizeof(a) - 1
+  );
+
+  asegurarPeer(destino);
+
+  esp_now_send(
+    destino,
+    (const uint8_t *)&a,
+    sizeof(a)
+  );
+}
+
+// ========== PROCESAR COMANDOS ==========
+
+void procesarComando(const Rx &r) {
+
+  if (r.len != sizeof(Comando)) return;
+
+  Comando c;
+
+  memcpy(&c, r.datos, sizeof(c));
+
+  if (c.clave != CLAVE_CMD) return;
+
+  uint8_t res;
+
+  if (crc8(r.datos, sizeof(c) - 1) != c.crc) {
+
+    res = RES_CRC;
+
+  } else if (c.codigo < 1 || c.codigo > 4) {
+
+    res = RES_DESCONOC;
+
+  } else if (hayUltimaSeq &&
+             c.seq == ultimaSeq) {
+
+    res = RES_DUPLICADO;
+
+  } else {
+
+    switch (c.codigo) {
+
+      case 1:
+
+        estadoMec |= EST_MEC1;
+
+        Serial.println("PANEL SOLAR 1 ACTIVADO");
+
+        break;
+
+      case 2:
+
+        estadoMec |= EST_MEC2;
+
+        Serial.println("PANEL SOLAR 2 ACTIVADO");
+
+        break;
+
+      case 3:
+
+        estadoMec |= EST_MEC3;
+
+        Serial.println("ANTENA ACTIVADA");
+
+        break;
+
+      case 4:
+
+        estadoMec |= 0x07;
+
+        Serial.println("TODOS ACTIVADOS");
+
+        break;
+    }
+
+    actualizarLeds();
+
+    ultimaSeq = c.seq;
+    hayUltimaSeq = true;
+
+    res = RES_EJECUTADO;
+  }
+
+  Serial.printf(
+    "[CMD] codigo=%u seq=%u resultado=%u "
+    "mecanismos=%u%u%u\n",
+    c.codigo,
+    c.seq,
+    res,
+    (estadoMec >> 2) & 1,
+    (estadoMec >> 1) & 1,
+    estadoMec & 1
+  );
+
+  enviarConfirmacion(
+    r.mac,
+    c.codigo,
+    c.seq,
+    res
+  );
+}
+
+// ========== SETUP ==========
+
+void setup() {
+
+  Serial.begin(115200);
+
+  delay(300);
+
+  randomSeed(esp_random());
+
+  int pines[3] = {
+    PIN_LED_M1,
+    PIN_LED_M2,
+    PIN_LED_M3
+  };
+
+  for (int i = 0; i < 3; i++) {
+
+    if (pines[i] >= 0) {
+
+      pinMode(pines[i], OUTPUT);
+    }
+  }
+
+  actualizarLeds();
+
+  WiFi.mode(WIFI_STA);
+
+  WiFi.disconnect();
+
+  esp_wifi_set_channel(
+    CANAL_WIFI,
+    WIFI_SECOND_CHAN_NONE
+  );
+
+  if (esp_now_init() != ESP_OK) {
+
+    Serial.println("Error ESP-NOW");
+
+    delay(1000);
+
+    ESP.restart();
+  }
+
+  colaRx = xQueueCreate(N_RX, sizeof(Rx));
+
+  if (!colaRx) {
+
+    Serial.println("Error cola RX");
+
+    ESP.restart();
+
+    return;
+  }
+
+  esp_now_register_recv_cb(alRecibir);
+
+  asegurarPeer(MAC_TIERRA);
+
+  Serial.println("========================");
+  Serial.println("CUBESAT ESP32 DE VUELO");
+  Serial.println("MODO DE PRUEBA SIMULADO");
+  Serial.println("========================");
+
+  Serial.print("MAC: ");
+  Serial.println(WiFi.macAddress());
+
+  Serial.printf(
+    "Telemetria: %u bytes\n",
+    (unsigned)sizeof(Telemetria)
+  );
+
+  Serial.println("Frecuencia: 4 Hz");
+
+  tUltimo = millis();
+}
+
+// ========== LOOP ==========
+
+void loop() {
+
+  // Revisar comandos recibidos
+
+  Rx r;
+
+  while (desencolar(r)) {
+
+    procesarComando(r);
+  }
+
+  // Enviar telemetria cada 250 ms
+
+  uint32_t ahora = millis();
+
+  if (ahora - tUltimo >= PERIODO_MS) {
+
+    tUltimo += PERIODO_MS;
+
+    if (ahora - tUltimo > PERIODO_MS) {
+
+      tUltimo = ahora;
+    }
+
+    Telemetria t;
+
+    generarDatosSimulados(t);
+
+    if (esp_now_send(
+          MAC_TIERRA,
+          (const uint8_t *)&t,
+          sizeof(t)
+        ) != ESP_OK) {
+
+      falloEnvio++;
+    }
+
+    contador++;
+
+    // Mostrar resumen cada segundo
+
+    if (contador % 4 == 0) {
+
+      Serial.printf(
+        "#%lu P=%.0f Pa Alt=%.1f m "
+        "T=%.1f C Vbat=%.2f V "
+        "Hall=%u Estado=0x%02X Fallos=%lu\n",
+
+        (unsigned long)t.contador,
+
+        t.presion_Pa,
+        t.altitud_m,
+        t.temperatura_C,
+        t.vbat_V,
+        t.hall_raw,
+        t.estado,
+
+        (unsigned long)falloEnvio
+      );
+    }
+  }
+}
